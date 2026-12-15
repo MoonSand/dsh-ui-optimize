@@ -156,7 +156,10 @@ console.log('apply helpers')
     check('the generated helper parses', checked.status === 0, String(checked.stderr || '').slice(0, 300))
   }
   check('the helper runs pnpm through node, not through PATH', rendered.includes('candidate.node === true ? process.execPath'), '')
-  check('the helper never spawns a bare pnpm.cmd first', rendered.indexOf('pnpm.cmd') > rendered.indexOf('candidates'), '')
+  /* `pnpm.cmd` only exists as the last-resort Windows fallback inside the embedded
+   * candidate list; on Linux the same list ends in a plain `pnpm`, so the literal
+   * may be absent entirely. Either way it must never precede the candidate list. */
+  check('the helper never spawns a bare pnpm.cmd first', rendered.indexOf("'pnpm.cmd'") <= rendered.indexOf('const candidates ='), '')
   /* One pnpm call per package: a single bad version used to roll the whole batch
    * back, so one 404 took fourteen healthy plugins down with it. */
   const many = renderApplyNodeScript(['a@1.0.0', 'b@2.0.0'], 1234, join(root, 'fake-profile'), undefined)
