@@ -2243,9 +2243,46 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
          * registry (what exists and how old it is). No marketplace plugin is
          * involved, so it keeps working when dshmarket is absent. */
         function pluginManager() {
-          const remote = ctx.remote || (typeof ctx.get === 'function' ? ctx.get('remote') : null)
-          const pm = remote && remote.pluginManager
-          return pm && typeof pm.listBundles === 'function' ? pm : null
+          return probePluginManager().pm
+        }
+
+        /* Says why the bridge is unusable, not just that it is: a host upgrade can
+         * move the remote namespace or change its call shape, and the panel must
+         * report what it actually saw instead of one generic sentence. Only type
+         * names and host error text are surfaced. */
+        function probePluginManager() {
+          let remote = null
+          try {
+            remote = ctx.remote || (typeof ctx.get === 'function' ? ctx.get('remote') : null)
+          } catch (err) {
+            return { pm: null, why: 'remote lookup threw: ' + failureMessage(err) }
+          }
+          if (!remote) return { pm: null, why: 'ctx.remote is ' + (remote === null ? 'null' : typeof remote) }
+          let pm = null
+          try {
+            pm = remote.pluginManager
+          } catch (err2) {
+            return { pm: null, why: 'remote.pluginManager threw: ' + failureMessage(err2) }
+          }
+          if (!pm) {
+            let keys = ''
+            try {
+              keys = Object.keys(remote).slice(0, 16).join(',')
+            } catch {
+              keys = '?'
+            }
+            return { pm: null, why: 'remote.pluginManager is ' + (pm === null ? 'null' : typeof pm) + ' (remote has: ' + keys + ')' }
+          }
+          if (typeof pm.listBundles !== 'function') {
+            let own = ''
+            try {
+              own = Object.keys(pm).slice(0, 16).join(',')
+            } catch {
+              own = '?'
+            }
+            return { pm: null, why: 'listBundles is ' + typeof pm.listBundles + ' (pluginManager has: ' + own + ')' }
+          }
+          return { pm: pm, why: '' }
         }
 
         function withTimeout(promise, ms) {
@@ -2379,29 +2416,43 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
          * section split, the count and the badge all derive from this. */
         async function collectUpdates(onRow) {
           if (scanCache.value && Date.now() - scanCache.at < SCAN_CACHE_MS) return scanCache.value
-          const pm = pluginManager()
-          if (!pm) return { supported: false, checked: 0, rows: [] }
+          const probe = probePluginManager()
+          const pm = probe.pm
+          if (!pm) return { supported: false, checked: 0, rows: [], reason: probe.why }
           let listed = null
           /* A remote proxy can throw on the call itself (dead channel), not only
            * reject the promise — that used to escape load() and leave the panel
            * in "loading" with the watchdog as the only thing still talking. */
           let answer
           try {
-            answer = await withTimeout(pm.listBundles(), 8000)
+            /* The 0.3 host validates every remote call; an empty options bag is
+             * the shape its own plugin page passes to listBundles. */
+            answer = await withTimeout(pm.listBundles({}), 8000)
           } catch (err) {
             return {
               supported: false,
               checked: 0,
               rows: [],
               stalled: 'listBundles',
+              reason: 'listBundles threw: ' + failureMessage(err),
             }
           }
           if (answer.timedOut) {
-            return { supported: false, checked: 0, rows: [], stalled: 'listBundles' }
+            return { supported: false, checked: 0, rows: [], stalled: 'listBundles', reason: 'listBundles timed out' }
           }
-          if (answer.error !== undefined) return { supported: false, checked: 0, rows: [] }
+          if (answer.error !== undefined) return { supported: false, checked: 0, rows: [], reason: 'listBundles rejected: ' + failureMessage(answer.error) }
           listed = answer.value
-          if (!listed || listed.ok !== true) return { supported: false, checked: 0, rows: [] }
+          if (Array.isArray(listed)) listed = { ok: true, value: listed }
+          if (!listed || listed.ok !== true) {
+            let shape = ''
+            try {
+              shape = JSON.stringify(listed).slice(0, 160)
+            } catch {
+              shape = String(listed)
+            }
+            const why = listed && listed.error ? failureMessage(listed.error) : shape
+            return { supported: false, checked: 0, rows: [], reason: 'listBundles answered ' + (why || typeof listed) }
+          }
           const installed = (listed.value || []).filter(function (item) {
             return item && item.installed === true
           })
@@ -2872,9 +2923,48 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
           const [pendingNote, setPendingNote] = React.useState('')
           const [applyLog, setApplyLog] = React.useState([])
           const [applyRunning, setApplyRunning] = React.useState(false)
-          /* A queued batch is "applied" until DSH restarts and the page reloads, which is
-           * a ~40 second silence. Poll its log so the click shows movement instead of a
-           * frozen list. */
+          /* The staged log is the only evidence this batch produces, so the row label
+           * follows it and never the click. A 202 from the host only means "queued";
+           * treating "not running yet" as success painted every row green the instant the
+           * batch started, and the next poll took it straight back. 'pending' means
+           * queued-but-unproven, and only a finished run may claim a verdict. */
+          const [applyStatus, setApplyStatus] = React.useState('pending')
+          /* Per-package verdicts come from the staged log, never from the click. The
+           * batch now runs one pnpm call per plugin, so each row can carry its own
+           * outcome ('run' / 'ok' / 'fail') instead of one shared batch colour. */
+          function markPackages(lines) {
+            if (!Array.isArray(lines) || lines.length === 0) return
+            const specName = function (spec) {
+              const at = spec.lastIndexOf('@')
+              return at > 0 ? spec.slice(0, at) : spec
+            }
+            const started = new Set()
+            const ok = new Set()
+            const bad = new Set()
+            let finished = false
+            for (const line of lines) {
+              if (line.indexOf('pkg start ') === 0) started.add(specName(line.slice(10)))
+              else if (line.indexOf('pkg ok ') === 0) ok.add(specName(line.slice(7)))
+              else if (line.indexOf('pkg failed ') === 0) bad.add(specName(line.slice(11)))
+              else if (line.indexOf('apply done') !== -1) finished = true
+            }
+            let touched = false
+            const next = updateRun.rows.map(function (row) {
+              if (row.state !== 'applied') return row
+              let outcome = row.applyOutcome || ''
+              if (ok.has(row.name)) outcome = 'ok'
+              else if (bad.has(row.name)) outcome = 'fail'
+              else if (started.has(row.name)) outcome = 'run'
+              else if (finished) outcome = 'fail'
+              if (outcome === (row.applyOutcome || '')) return row
+              touched = true
+              const detail = outcome === 'fail'
+                ? (bad.has(row.name) ? translate('updates.applyFailedRow') : translate('updates.applyNoResult'))
+                : ''
+              return Object.assign({}, row, { applyOutcome: outcome, detail: detail })
+            })
+            if (touched) updateRun.set({ rows: next })
+          }
           const batchQueued = rows.some(function (row) { return row.state === 'applied' })
           React.useEffect(function () {
             if (!batchQueued) {
@@ -2885,10 +2975,36 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             let stopped = false
             function tick() {
               readApplyLog().then(function (data) {
-                if (!stopped && data) {
-                  setApplyLog(data.lines.slice(-8))
-                  setApplyRunning(data.running === true)
+                if (stopped || !data) return
+                markPackages(data.lines)
+                setApplyLog(data.lines.slice(-8))
+                setApplyRunning(data.running === true)
+                const text = data.lines.join('\n')
+                const started = text.indexOf('apply start') !== -1
+                const finished = started && text.indexOf('apply done') !== -1
+                if (!finished) {
+                  setApplyStatus('pending')
+                  return
                 }
+                const rolledBack = /rolling back|rolled back/i.test(text)
+                setApplyStatus(rolledBack ? 'failed' : 'succeeded')
+                if (!rolledBack) return
+                /* A rolled-back batch changed nothing on disk, so its rows must not turn
+                 * green: turn them red and keep the last log line as the reason. */
+                const reason = data.lines
+                  .filter(function (line) {
+                    return line.indexOf('apply start') === -1 && line.indexOf('apply done') === -1 && line.trim() !== ''
+                  })
+                  .slice(-2)
+                  .join(' ')
+                  .trim()
+                updateRun.set({
+                  rows: updateRun.rows.map(function (row) {
+                    return row.state === 'applied'
+                      ? Object.assign({}, row, { state: 'failed', detail: reason || 'pnpm failed' })
+                      : row
+                  }),
+                })
               })
             }
             tick()
@@ -2994,7 +3110,12 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
              * carried over as well, which left a green "updated" card sitting in
              * the list forever — the scan already says it is up to date, so the
              * card no longer belongs anywhere. */
-            const carried = updateRun.rows.filter(function (row) { return row.state === 'running' })
+            /* Every row that is not "nothing happened yet" survives a rescan. Keeping
+             * only in-flight rows meant a failed batch went back to plain frames as soon
+             * as the list refreshed, which reads like the click fixed everything. */
+            const carried = updateRun.rows.filter(function (row) {
+              return row.state !== undefined && row.state !== 'idle'
+            })
             if (warm) {
               const merged = carried.slice()
               warm.rows.forEach(function (row) {
@@ -3036,14 +3157,10 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             })
             if (!alive.current) return
             if (scan.supported === false) {
-              if (scan.stalled === 'listBundles') {
-                phaseRef.current = 'error'
-                setPhaseSafe('error')
-                setMessage(translate('updates.pmStalled'))
-                return
-              }
+              phaseRef.current = 'error'
               setPhaseSafe('error')
-              setMessage(translate('updates.pmStalled'))
+              const detail = scan.reason ? ' [' + scan.reason + ']' : ''
+              setMessage(translate('updates.pmStalled') + detail)
               return
             }
             setChecked(scan.checked)
@@ -3420,7 +3537,16 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
              * While the batch is still running it wears the same yellow + moving bar as
              * a live install; once the log says it is done it turns green like any other
              * finished row, so the pending area reads the same way as the ready one. */
-            const shownState = row.state === 'applied' ? (applyRunning ? 'running' : 'succeeded') : row.state
+            const shownState = row.state === 'applied'
+              ? row.applyOutcome === 'ok'
+                ? 'succeeded'
+                : row.applyOutcome === 'fail'
+                  ? 'failed'
+                  : row.applyOutcome === 'run'
+                    ? 'running'
+                    /* queued but not seen in the log yet: keep it neutral */
+                    : 'running'
+              : row.state
             const usingFallback = !!target && target.fallback
             const fallbackShown = usingFallback ? target.version : ''
             /* A running or finished row speaks with its state, not with the plan:
@@ -3429,8 +3555,12 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             /* A row the host cannot load is not a failed update to retry: it reads
              * as one fact ("this DSH cannot load it"), with the raw failure code
              * left in the log rather than on the card. */
-            const stateLabel = row.state === 'applied' && !applyRunning
-              ? translate('updates.succeeded')
+            const stateLabel = row.state === 'applied'
+              ? row.applyOutcome === 'ok'
+                ? translate('updates.succeeded')
+                : row.applyOutcome === 'fail'
+                  ? translate('updates.failed')
+                  : translate('updates.running')
               : updateLabel(row)
             const label = row.compat ? '' : (idle ? (quiet || usingFallback ? '' : updateLabel(row)) : stateLabel)
             /* Nothing to install yet: say how far the nearest candidate is, so a
@@ -3605,16 +3735,10 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             /* Both of these belong to the restart batch, so they sit under its own
              * heading instead of under the (often empty) ready list. */
             phase === 'ready' && pendingNote ? h('p', { className: 'dsuik-up-note is-after-pending' }, pendingNote) : null,
-            phase === 'ready' && batchQueued
-              ? h('div', { className: 'dsuik-up-log' },
-                  h('div', { className: 'dsuik-up-log-head' }, translate('updates.logTitle')),
-                  applyLog.length > 0
-                    ? applyLog.map(function (line, index) {
-                        return h('div', { className: 'dsuik-up-log-line', key: 'log' + index }, line)
-                      })
-                    : h('div', { className: 'dsuik-up-log-line is-empty' }, translate('updates.logWaiting')),
-                )
-              : null,
+            /* The raw installer log used to be printed here. It belongs in
+             * %TEMP%\.ui-optimize\apply.log for diagnosis, not on the page: the rows
+             * already carry their own verdict, and a wall of pnpm output under them
+             * read like a failure even when every package landed. */
             phase === 'ready' ? sectionArea('updates.section.waiting', groups.waiting, true, 'updates.section.waitingHint', false) : null,
             phase === 'ready'
               ? sectionArea(
@@ -3657,10 +3781,6 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
 .dsuik-up-section.is-muted .dsuik-up-row{opacity:.7;background:transparent;}
 .dsuik-up-note.is-after-ready{margin-top:-4px;}
 .dsuik-up-note.is-after-pending{margin-top:-2px;}
-.dsuik-up-log{margin:-4px 0 2px;padding:8px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);max-height:150px;overflow:auto;}
-.dsuik-up-log-head{font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-secondary);margin-bottom:4px;}
-.dsuik-up-log-line{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;word-break:break-all;}
-.dsuik-up-log-line.is-empty{font-style:italic;}
 .dsuik-up-note.is-empty{padding:10px 12px;border:1px dashed var(--dsw-alias-border-l1);border-radius:10px;}
 .dsuik-up-loading{display:flex;align-items:center;justify-content:center;gap:8px;padding:34px 0 30px;font-size:13px;color:var(--dsw-alias-label-secondary);animation:dsuik-up-in .2s ease-out both;}
 @media (prefers-reduced-motion: reduce){.dsuik-up-section,.dsuik-up-row,.dsuik-up-loading{animation:none;}}

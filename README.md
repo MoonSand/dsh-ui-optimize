@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 A collection of switches that tune how DeepSeek Harness looks and behaves — the whole interface, not a few named screens. Each switch works on its own, and more arrive as the shell grows.
 
-Today: a **theme gallery** of eight minimalist themes (each defining one palette for light and one for dark), **sidebar panel folding** — the panel rows collapse into a single **Panels** entry that opens a two-column launcher — and the **desktop Reload/Restart buttons** at the sidebar foot.
+Today: a **theme gallery** of eight minimalist themes (each defining one palette for light and one for dark), **sidebar panel folding** — the panel rows collapse into a single **Panels** entry that opens a two-column launcher — the **desktop Reload/Restart buttons** at the sidebar foot, and an **Updates tab** in the plugin page that upgrades installed plugins one at a time.
 
 Colours travel only through `ctx.theme.overrideTokens`, as a single layer of theme variables. No structural CSS is injected and no other plugin's DOM is read, so an upstream redesign can at worst make the colours inert — it cannot break the layout.
 
@@ -39,21 +39,18 @@ The launcher follows the pattern of the community plugin [dsh-sidebar-shelf](htt
 
 ### Updates
 
-The plugin page gets an **Updates** tab. It reads what is installed from the host's own plugin manager and each package's newest release and publish time from the npm registry — no marketplace plugin involved — then updates the whole eligible set with one click through that same host service.
+The plugin page gets an **Updates** tab. It reads what is installed from the host's own plugin manager and each package's newest release and publish time from the npm registry — no marketplace plugin involved. Only plugins whose **newest release was published at least 24 hours ago** are picked by *Update all*: anything younger is listed with the time left and skipped (a release from hours ago can still be withdrawn or patched), and a release whose publish time cannot be read is skipped too — the rule cannot be confirmed, so it is not claimed. Releases the host marks **incompatible with the running DSH version** (its `engines.dsh` or a DSH peer package is not satisfied) get their own section, state the version they need, and are never picked by *Update all*. Plugins installed from a local `link:` or a git source stay out of the list — updating them would overwrite the checkout.
 
-Only releases **published at least 24 hours ago** are installed. Anything younger is listed with the time left and skipped: a release published hours ago can still be withdrawn or patched. A release whose publish time cannot be read is skipped too — the rule cannot be confirmed, so it is not claimed. Releases the host marks **incompatible with the running DSH version** (its `engines.dsh` or a DSH peer package is not satisfied) get their own section, state the version they need, and are never picked by *Update all* — so right after a DSH upgrade the tab tells you what is waiting on the plugins instead of failing mid-update.
+Clicking *Update all* hands the batch to this plugin's Host half, which works in the background and installs **one plugin at a time** with the pnpm bundled in the DSH runtime (backing up the profile `package.json` before each one). A plugin that fails has only its own `package.json` restored; the rest carry on. Once the batch finishes, the app is asked to restart if at least one package was installed, so the new versions load. Per-row progress and verdicts come from the install log written by the background script (`%TEMP%\.ui-optimize\apply.log`; the equivalent path under `$TMPDIR` on Linux). The panel does not show the raw log pane; read that file when troubleshooting.
 
-Updates run through the host plugin manager, i.e. the same path the plugin page uses when you update one entry by hand; progress and failure codes come back from it. Releases that are already loaded cannot be swapped in a running host, so that batch is staged instead: on the Linux host DSH stops once, the batch is installed with pnpm, and DSH starts again; in the desktop app the same batch is installed while the app restarts itself. Reload the page afterwards: the new client half only loads on a fresh page.
-
-If the host's plugin manager is unavailable, the tab says so instead of pretending to check.
+If the host's plugin manager is unavailable, the tab says so along with the reason instead of pretending to check.
 
 ## Known limitations
 
 - The theme choice lives in browser `localStorage`; it is lost with the browser profile or site data
+- Plugins installed from a local `link:` or a git source are not offered in Updates; *Update all* only upgrades releases on the npm registry that are at least 24 hours old, and the app needs a restart before the new versions load
 - Reload and Restart are **desktop-app only**: in a browser both switches are disabled and the sidebar-foot buttons are not rendered at all — the fnOS shell already provides its own refresh and restart entries
 - The restart action is a process-level operation that cannot be verified automatically
-- The **More** row is not folded; it stays in the native rail
-- The launcher keeps the shell's own panel order — it does not sort, pin or reorder
 - The **More** row is not folded; it stays in the native rail
 - The launcher keeps the shell's own panel order — it does not sort, pin or reorder
 - Sidebar folding and `dsh-sidebar-shelf` rewrite the same rail; enable one of them, not both

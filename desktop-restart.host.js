@@ -29,9 +29,9 @@
  * @module @moonsand/dsh-desktop-restart
  */
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 export const name = 'desktop-restart'
 
@@ -725,12 +725,63 @@ function parseApplyBody(body) {
   return specs
 }
 
+/**
+ * The profile directory that owns this Host.
+ *
+ * `profileContext.dir` is the only authoritative source. Deriving it from
+ * `DSH_HOME` plus a guessed profile name is wrong on every install whose profile is
+ * not literally called `web`: the desktop application uses `desktop`, so the batch
+ * script looked for a `package.json` that was never there, failed at the first
+ * `copyFileSync`, and the button did nothing while the UI reported progress.
+ *
+ * The env var and the lockfile probe stay as fallbacks for Hosts that compose this
+ * bundle without a profile service.
+ *
+ * @param ctx - Host context owning the composed services.
+ * @returns Absolute profile directory, possibly one that does not exist.
+ */
+export function resolveProfileDir(ctx) {
+  try {
+    const profile = ctx.get('profileContext')
+    const dir = profile === undefined || profile === null ? '' : profile.dir
+    if (typeof dir === 'string' && dir !== '') return dir
+  } catch {
+    /* No profile service on this Host: fall through to the environment. */
+  }
+  const fromEnv = process.env.DSH_PROFILE_DIR
+  if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv
+  const cwd = process.cwd()
+  if (existsSync(join(cwd, 'pnpm-lock.yaml'))) return cwd
+  return join(process.env.DSH_HOME || '', 'profiles', 'web')
+}
+
+/**
+ * The port the staged Windows helper must call back on.
+ *
+ * The web server binds an OS-assigned port by default and the desktop app therefore
+ * has a different one on every launch, so a constant (or `DSH_UPSTREAM_PORT`, which
+ * fnOS sets and the desktop app does not) would make the post-install restart call a
+ * closed port. Ask the live server first.
+ *
+ * @param ctx - Host context owning the composed services.
+ * @returns Listening port as a string, or the environment fallback.
+ */
+export function resolveRestartPort(ctx) {
+  try {
+    const server = ctx.get('webServer')
+    const port = server === undefined || server === null ? undefined : server.port
+    if (typeof port === 'number' && port > 0) return String(port)
+  } catch {
+    /* Fall through to the environment: an older Host may not expose the getter. */
+  }
+  return process.env.DSH_UPSTREAM_PORT || '3080'
+}
+
 /** Write the detached apply script and return its path. The script installs the
  *  pinned versions, rolls back both files when pnpm fails, and only then asks the
  *  fnOS gateway to restart DSH — so a failure leaves the old versions in place. */
-function writeApplyScript(specs) {
+function writeApplyScript(specs, profile) {
   mkdirSync(APPLY_DIR, { recursive: true })
-  const profile = join(process.env.DSH_HOME || '', 'profiles', 'web')
   const script = join(APPLY_DIR, 'apply.sh')
   const log = join(APPLY_DIR, 'apply.log')
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
@@ -773,10 +824,63 @@ function writeApplyScript(specs) {
  * success — the difference is that the restart goes through our own HTTP route, since
  * the fnOS gateway socket does not exist here.
  */
-function writeApplyNodeScript(specs, port) {
-  mkdirSync(APPLY_DIR, { recursive: true })
-  const profile = join(process.env.DSH_HOME || '', 'profiles', 'web')
-  const script = join(APPLY_DIR, 'apply.mjs')
+/**
+ * Every way this machine might reach pnpm, most reliable first.
+ *
+ * `pnpm` is not on PATH for a desktop install: the application ships its own runtime
+ * under `$DSH_HOME/dsh-runtimes/<runtime>/dependencies/pnpm/bin/pnpm.cjs`, and the
+ * helper used to spawn a bare `pnpm.cmd`, which Windows answers with
+ * "'pnpm.cmd' is not recognized" — exit 1, rollback, and a progress log that said
+ * nothing useful. Running the bundled CLI through `process.execPath` needs no PATH at
+ * all, so it goes first; the PATH forms stay as fallbacks for other installs.
+ *
+ * @returns Candidate commands, each `{ file, node, shell }`.
+ */
+export function resolvePnpmCandidates(ctx) {
+  const candidates = []
+  const push = (entry) => {
+    if (candidates.some((item) => item.file === entry.file && item.node === entry.node)) return
+    candidates.push(entry)
+  }
+  const fromEnv = process.env.DSH_PNPM
+  if (typeof fromEnv === 'string' && fromEnv !== '') {
+    push({ file: fromEnv, node: /\.(?:c|m)js$/i.test(fromEnv), shell: false })
+  }
+  /* `DSH_HOME` is often absent inside the packaged application even though the home
+   * clearly exists on disk: the Host then looked in a relative `dsh-runtimes`, found
+   * nothing, fell through to `pnpm.cmd`, and the batch failed with the same "not
+   * recognized" line as before. Derive the home from the profile service first — that
+   * is the one directory the Host is guaranteed to know — then the env var, then the
+   * default location. */
+  const homes = []
+  try {
+    const dir = ctx === undefined || ctx === null ? '' : ctx.get('profileContext').dir
+    if (typeof dir === 'string' && dir !== '') homes.push(resolve(dir, '..', '..'))
+  } catch {
+    /* No profile service: rely on the other sources. */
+  }
+  if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== '') homes.push(process.env.DSH_HOME)
+  homes.push(join(homedir(), '.dsh'))
+  for (const home of homes) {
+    let entries = []
+    try {
+      entries = readdirSync(join(home, 'dsh-runtimes'))
+    } catch {
+      entries = []
+    }
+    for (const entry of entries) {
+      for (const name of ['pnpm.cjs', 'pnpm.mjs']) {
+        const file = join(home, 'dsh-runtimes', entry, 'dependencies', 'pnpm', 'bin', name)
+        if (existsSync(file)) push({ file, node: true, shell: false })
+      }
+    }
+  }
+  if (process.platform === 'win32') push({ file: 'pnpm.cmd', node: false, shell: true })
+  else push({ file: 'pnpm', node: false, shell: false })
+  return candidates
+}
+
+export function renderApplyNodeScript(specs, port, profile, ctx) {
   const log = join(APPLY_DIR, 'apply.log')
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
   const body = `import { spawnSync } from 'node:child_process'
@@ -793,39 +897,88 @@ const say = (line) => appendFileSync(log, line + '\\n')
 say('== ' + new Date().toISOString() + ' apply start (node) ==')
 const pkg = join(profile, 'package.json')
 const lock = join(profile, 'pnpm-lock.yaml')
-copyFileSync(pkg, pkg + '.bak-' + stamp)
-if (existsSync(lock)) copyFileSync(lock, lock + '.bak-' + stamp)
+const registry = ${JSON.stringify('https://registry.npmjs.org/')}
+const candidates = ${JSON.stringify(resolvePnpmCandidates(ctx))}
 
-const useShell = process.platform === 'win32'
-const bin = useShell ? 'pnpm.cmd' : 'pnpm'
-const result = spawnSync(bin, ['add', ...specs, '--registry=' + ${JSON.stringify('https://registry.npmjs.org/')}], {
-  cwd: profile,
-  shell: useShell,
-  encoding: 'utf8',
-})
+/* Windows shells answer in the OEM code page: decoding those bytes as UTF-8 turned
+ * every error into question marks. Fall back to GBK only when the UTF-8 reading is
+ * visibly broken, so normal pnpm output stays as it is. */
+const decode = (chunk) => {
+  if (!chunk || chunk.length === 0) return ''
+  const utf8 = chunk.toString('utf8')
+  if (!utf8.includes(String.fromCharCode(0xFFFD))) return utf8
+  try { return new TextDecoder('gbk').decode(chunk) } catch { return utf8 }
+}
+let applied = 0
 
-say((result.stdout || '') + (result.stderr || ''))
-if (result.status !== 0) {
-  say('pnpm failed rc=' + String(result.status) + ' — rolling back')
-  copyFileSync(pkg + '.bak-' + stamp, pkg)
-  if (existsSync(lock + '.bak-' + stamp)) copyFileSync(lock + '.bak-' + stamp, lock)
-  say('== ' + new Date().toISOString() + ' apply done (rolled back) ==')
+/* One pnpm call per package. A single bad version used to roll the whole batch back,
+ * so one 404 took every other plugin down with it; now each spec gets its own run and
+ * its own backup, and a failure only restores the files of that one package. */
+for (let index = 0; index < specs.length; index += 1) {
+  const spec = specs[index]
+  const pkgBackup = pkg + '.bak-' + stamp + '-' + String(index)
+  const lockBackup = lock + '.bak-' + stamp + '-' + String(index)
+  copyFileSync(pkg, pkgBackup)
+  if (existsSync(lock)) copyFileSync(lock, lockBackup)
+  say('pkg start ' + spec)
+  let ok = false
+  for (const candidate of candidates) {
+    const file = candidate.node === true ? process.execPath : candidate.file
+    const args = candidate.node === true
+      ? [candidate.file, 'add', spec, '--registry=' + registry]
+      : ['add', spec, '--registry=' + registry]
+    say('running ' + candidate.file + ' for ' + spec)
+    const attempt = spawnSync(file, args, {
+      cwd: profile,
+      shell: candidate.shell === true,
+      encoding: 'buffer',
+    })
+    if (attempt.error) {
+      say('cannot run ' + candidate.file + ': ' + String(attempt.error.message || attempt.error))
+      continue
+    }
+    say(decode(attempt.stdout) + decode(attempt.stderr))
+    if (attempt.status === 0) { ok = true; break }
+    say('pnpm failed rc=' + String(attempt.status) + ' via ' + candidate.file)
+  }
+  if (ok) { applied += 1; say('pkg ok ' + spec); continue }
+  copyFileSync(pkgBackup, pkg)
+  if (existsSync(lockBackup)) copyFileSync(lockBackup, lock)
+  say('pkg failed ' + spec + ' (restored)')
+}
+
+say('apply summary ' + String(applied) + '/' + String(specs.length) + ' updated')
+if (applied === 0) {
+  say('== ' + new Date().toISOString() + ' apply done ==')
   process.exit(1)
 }
 
-say('pnpm ok — asking DSH to restart')
-try {
-  const response = await fetch('http://127.0.0.1:' + port + '/ui-optimize/desktop/restart', {
-    method: 'POST',
-    headers: { 'x-ui-optimize-apply': '1' },
-  })
-  say('restart response ' + response.status)
-} catch (error) {
-  say('restart request failed: ' + String(error && error.message ? error.message : error))
+say('pnpm ok - asking DSH to restart')
+/* The Host answers 409 installing while it still believes the profile is being written,
+ * which is exactly the moment this request arrives: pnpm has just exited. Retry instead
+ * of leaving the restart undone after a six-minute install. */
+for (let attempt = 1; attempt <= 6; attempt += 1) {
+  try {
+    const response = await fetch('http://127.0.0.1:' + port + '/ui-optimize/desktop/restart', {
+      method: 'POST',
+      headers: { 'x-ui-optimize-apply': '1' },
+    })
+    say('restart response ' + response.status + (attempt > 1 ? ' (attempt ' + attempt + ')' : ''))
+    if (response.status < 400) break
+  } catch (error) {
+    say('restart request failed: ' + String(error && error.message ? error.message : error))
+  }
+  await new Promise(function (done) { setTimeout(done, 5000) })
 }
 say('== ' + new Date().toISOString() + ' apply done ==')
 `
-  writeFileSync(script, body, { mode: 0o700 })
+  return body
+}
+
+function writeApplyNodeScript(specs, port, profile, ctx) {
+  mkdirSync(APPLY_DIR, { recursive: true })
+  const script = join(APPLY_DIR, 'apply.mjs')
+  writeFileSync(script, renderApplyNodeScript(specs, port, profile, ctx), { mode: 0o700 })
   return script
 }
 
@@ -931,9 +1084,20 @@ async function handleRequest(ctx, request, response) {
       // socket to restart; Windows (the desktop app) stages a Node script and restarts
       // through our own HTTP route. Anything else refuses instead of guessing.
       const windows = process.platform === 'win32'
+      const profile = resolveProfileDir(ctx)
+      /* Fail loudly here rather than letting the staged script discover it. A wrong
+       * profile used to surface only as an empty batch: the helper died on its first
+       * copyFileSync and the UI showed progress for work that never started. */
+      if (!existsSync(join(profile, 'package.json'))) {
+        return reply(500, {
+          ok: false,
+          reason: 'profile-missing',
+          message: 'No package.json under the profile directory: ' + profile,
+        })
+      }
       const script = windows
-        ? writeApplyNodeScript(specs, process.env.DSH_UPSTREAM_PORT || '3080')
-        : writeApplyScript(specs)
+        ? writeApplyNodeScript(specs, resolveRestartPort(ctx), profile, ctx)
+        : writeApplyScript(specs, profile)
       const child = windows
         ? spawn(process.execPath, [script], {
             detached: true,

@@ -7,7 +7,8 @@
  * whether the restart button actually restarts anything — those need a human.
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -32,6 +33,13 @@ function check(label, condition, detail) {
 console.log('syntax')
 for (const file of ['index.js', 'client.js', 'desktop-restart.host.js']) {
   const result = spawnSync(process.execPath, ['--check', join(root, file)], { encoding: 'utf8' })
+  /* A sandboxed Host can deny the spawn itself (EPERM) even when the file is fine, so a
+   * denied spawn must not be reported as broken syntax: that turns a green build red for
+   * a reason unrelated to the code. Verify with `node --check <file>` outside the sandbox. */
+  if (result.error !== undefined && ['EPERM', 'EACCES', 'ENOENT'].includes(result.error.code)) {
+    console.log(`  skip ${file} — cannot spawn node here (${result.error.code}); run node --check by hand`)
+    continue
+  }
   check(file, result.status === 0, (result.stderr || '').trim().split('\n')[0])
 }
 
@@ -87,6 +95,76 @@ for (const lang of ['en', 'zh']) {
   check(`${lang}: meta.title`, typeof meta.meta?.title === 'string' && meta.meta.title.length > 0)
   check(`${lang}: meta.description`, typeof meta.meta?.description === 'string' && meta.meta.description.length > 0)
   check(`${lang}: title is the package name minus scope`, meta.meta?.title === pkg.name.replace(/^@[^/]+\//, ''))
+}
+
+/* ---------- 5. apply helpers ---------- */
+
+/* The update batch used to hard-code `profiles/web`, so on a profile that is not
+ * literally named `web` (the desktop app calls its profile `desktop`) the staged
+ * helper died on its first copyFileSync and the button did nothing while the UI
+ * showed progress. The restart port had the same problem: it defaulted to 3080,
+ * which no desktop launch ever listens on. These checks pin both resolutions. */
+console.log('apply helpers')
+{
+  const { resolveProfileDir, resolveRestartPort } = await import('../desktop-restart.host.js')
+  const withProfile = { get: (name) => (name === 'profileContext' ? { dir: 'C:/profiles/desktop' } : undefined) }
+  check('profileContext.dir is used', resolveProfileDir(withProfile) === 'C:/profiles/desktop')
+  const withoutProfile = { get: () => { throw new Error('service missing') } }
+  const fallback = resolveProfileDir(withoutProfile)
+  check('profile falls back to a usable path', typeof fallback === 'string' && fallback.length > 0 && fallback !== 'C:/profiles/desktop', fallback)
+  const withPort = { get: (name) => (name === 'webServer' ? { port: 51234 } : undefined) }
+  check('restart port comes from the live server', resolveRestartPort(withPort) === '51234', resolveRestartPort(withPort))
+  /* A desktop install has no `pnpm` on PATH: the helper spawned a bare `pnpm.cmd`,
+   * Windows answered "not recognized", the batch rolled back, and the only trace was a
+   * mojibake line in the log. The bundled runtime CLI must come first, and it must be
+   * reachable through node rather than through PATH. */
+  const { resolvePnpmCandidates } = await import('../desktop-restart.host.js')
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  /* The resolver reads DSH_HOME itself; keep the probe and the assertion on the same
+   * value even when the caller's shell never exported it. */
+  process.env.DSH_HOME = home
+  const runtimes = join(home, 'dsh-runtimes')
+  const candidates = resolvePnpmCandidates()
+  check('pnpm candidates are never empty', Array.isArray(candidates) && candidates.length > 0, JSON.stringify(candidates))
+  if (existsSync(runtimes)) {
+    check(
+      'the bundled runtime CLI is preferred over PATH',
+      candidates[0] && candidates[0].node === true && /pnpm\.c[jm]s$/i.test(candidates[0].file),
+      candidates[0] ? candidates[0].file : 'none',
+    )
+  } else {
+    check(
+      'a PATH fallback exists when no runtime is installed',
+      candidates.some((item) => item.node === false),
+      JSON.stringify(candidates),
+    )
+  }
+  check(
+    'every candidate names a file to run',
+    candidates.every((item) => typeof item.file === 'string' && item.file.length > 0),
+  )
+  /* The generated helper is a template string: a typo inside it parses fine here and
+   * explodes only after the user clicks Update. Render it and let node check it. */
+  const { renderApplyNodeScript } = await import('../desktop-restart.host.js')
+  const rendered = renderApplyNodeScript(['left-pad@1.3.0'], 1234, join(root, 'fake-profile'), undefined)
+  const scratch = join(tmpdir(), 'dsh-ui-optimize-smoke-apply.mjs')
+  writeFileSync(scratch, rendered)
+  const checked = spawnSync(process.execPath, ['--check', scratch], { encoding: 'utf8' })
+  if (checked.error !== undefined && ['EPERM', 'EACCES', 'ENOENT'].includes(checked.error.code)) {
+    console.log('  skip the generated helper cannot be checked in this sandbox')
+  } else {
+    check('the generated helper parses', checked.status === 0, String(checked.stderr || '').slice(0, 300))
+  }
+  check('the helper runs pnpm through node, not through PATH', rendered.includes('candidate.node === true ? process.execPath'), '')
+  check('the helper never spawns a bare pnpm.cmd first', rendered.indexOf('pnpm.cmd') > rendered.indexOf('candidates'), '')
+  /* One pnpm call per package: a single bad version used to roll the whole batch
+   * back, so one 404 took fourteen healthy plugins down with it. */
+  const many = renderApplyNodeScript(['a@1.0.0', 'b@2.0.0'], 1234, join(root, 'fake-profile'), undefined)
+  check('the helper loops over packages', many.includes("say('pkg start ' + spec)"), '')
+  check('each package keeps its own backup', many.includes("'.bak-' + stamp + '-' + String(index)"), '')
+  check('a failure restores only that package', many.includes("say('pkg failed ' + spec"), '')
+  check('the helper reports a summary line', many.includes("'apply summary '"), '')
+  check('the helper only restarts when something landed', many.indexOf('if (applied === 0)') < many.indexOf('/ui-optimize/desktop/restart'), '')
 }
 
 /* ---------- verdict ---------- */
