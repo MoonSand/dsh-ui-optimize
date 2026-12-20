@@ -167,7 +167,17 @@ console.log('apply helpers')
   check('each package keeps its own backup', many.includes("'.bak-' + stamp + '-' + String(index)"), '')
   check('a failure restores only that package', many.includes("say('pkg failed ' + spec"), '')
   check('the helper reports a summary line', many.includes("'apply summary '"), '')
-  check('the helper only restarts when something landed', many.indexOf('if (applied === 0)') < many.indexOf('/ui-optimize/desktop/restart'), '')
+  /* The detached helper has no browser session; its restart POST got 401. It must not
+   * depend on that route, and the Host watches its successful exit instead. */
+  check('the helper leaves the restart to the host', many.indexOf("say('pnpm ok - asking DSH to restart')") > many.indexOf('if (applied === 0)') && many.indexOf('/ui-optimize/desktop/restart') === -1, '')
+  /* Two clicks used to launch two pnpm installs against the same node_modules and
+   * corrupt it. Pin the lock: exclusive create, refusal exit, release on both
+   * the early-failure path and the normal path. */
+  check('the helper takes an exclusive lock', many.includes("const lockFile = ") && many.includes("flag: 'wx'"), '')
+  check('the helper refuses a second live batch', many.includes('process.exit(3)') && many.includes('apply refused run='), '')
+  check('the helper releases its lock', many.includes('releaseLock()') && many.indexOf('releaseLock()') > many.indexOf("'apply summary '"), '')
+  const withRun = renderApplyNodeScript(['a@1.0.0'], 1234, join(root, 'fake-profile'), undefined, 'probe-run-42')
+  check('the helper stamps and echoes its run id', withRun.includes('const runId = "probe-run-42"') && withRun.includes("' apply start (node) run=' + runId"), '')
 }
 
 /* ---------- verdict ---------- */

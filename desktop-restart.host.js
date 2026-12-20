@@ -61,6 +61,16 @@ const APPLY_LOG_PATH = `${PREFIX}/apply/log`
 /** Where the detached apply run keeps its log and backups. */
 const APPLY_DIR = join(process.env.DSH_HOME || tmpdir(), '.ui-optimize')
 
+/** Held by the detached apply child while a batch runs; the Host itself guards the
+ *  start with `applyChild` so two clicks cannot overlap between spawn calls. */
+const APPLY_LOCK_PATH = join(APPLY_DIR, 'apply.lock')
+
+/** The apply child this Host spawned, until it exits. */
+let applyChild = null
+
+/** True between passing the busy check and assigning `applyChild` (same tick). */
+let applyDispatching = false
+
 /** Registry pinned to the public one: the machine default is a read-only mirror. */
 const APPLY_REGISTRY = 'https://registry.npmjs.org/'
 
@@ -880,21 +890,75 @@ export function resolvePnpmCandidates(ctx) {
   return candidates
 }
 
-export function renderApplyNodeScript(specs, port, profile, ctx) {
+/** True when a PID refers to a live process (EPERM still means "it exists"). */
+function processIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return !!error && error.code === 'EPERM'
+  }
+}
+
+/**
+ * One apply batch at a time. Without this guard every click (or every retry after a
+ * page reload) starts another pnpm process against the same node_modules: pnpm then
+ * fails with `ERR_PNPM_ENOENT ... rename ... node_modules\<pkg>` while the other run is
+ * mid-import, and one batch's rollback can overwrite the other's installed version.
+ */
+function applyBatchActive() {
+  if (applyDispatching || applyChild !== null) return true
+  try {
+    const holder = JSON.parse(readFileSync(APPLY_LOCK_PATH, 'utf8'))
+    if (holder && holder.pid !== process.pid && processIsAlive(holder.pid)) return true
+  } catch {
+    /* No lock, or a torn one from a dead child: nothing is running. */
+  }
+  return false
+}
+
+export function renderApplyNodeScript(specs, port, profile, ctx, runId) {
   const log = join(APPLY_DIR, 'apply.log')
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  const run = typeof runId === 'string' && runId.length > 0
+    ? runId
+    : stamp + '-' + Math.random().toString(36).slice(2, 8)
+  const lock = join(APPLY_DIR, 'apply.lock')
   const body = `import { spawnSync } from 'node:child_process'
-import { appendFileSync, copyFileSync, existsSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const log = ${JSON.stringify(log)}
 const profile = ${JSON.stringify(profile)}
 const specs = ${JSON.stringify(specs)}
 const stamp = ${JSON.stringify(stamp)}
+const runId = ${JSON.stringify(run)}
+const lockFile = ${JSON.stringify(lock)}
 const port = ${JSON.stringify(String(port))}
 const say = (line) => appendFileSync(log, line + '\\n')
 
-say('== ' + new Date().toISOString() + ' apply start (node) ==')
+const releaseLock = () => { try { rmSync(lockFile, { force: true }) } catch {} }
+const alive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0); return true } catch (error) { return !!error && error.code === 'EPERM' }
+}
+const lockText = JSON.stringify({ pid: process.pid, runId: runId, startedAt: new Date().toISOString() })
+try {
+  writeFileSync(lockFile, lockText, { flag: 'wx' })
+} catch (error) {
+  if (!error || error.code !== 'EEXIST') throw error
+  let holder = null
+  try { holder = JSON.parse(readFileSync(lockFile, 'utf8').replace(/^\\uFEFF/, '')) } catch {}
+  if (holder && alive(holder.pid)) {
+    /* Another Host process already owns this batch; do not touch node_modules. */
+    say('== ' + new Date().toISOString() + ' apply refused run=' + runId + ': another batch is running (pid ' + String(holder.pid) + ') ==')
+    process.exit(3)
+  }
+  /* The former owner died without cleaning up: take the stale lock over. */
+  writeFileSync(lockFile, lockText)
+}
+say('== ' + new Date().toISOString() + ' apply start (node) run=' + runId + ' ==')
 const pkg = join(profile, 'package.json')
 const lock = join(profile, 'pnpm-lock.yaml')
 const registry = ${JSON.stringify('https://registry.npmjs.org/')}
@@ -950,35 +1014,24 @@ for (let index = 0; index < specs.length; index += 1) {
 say('apply summary ' + String(applied) + '/' + String(specs.length) + ' updated')
 if (applied === 0) {
   say('== ' + new Date().toISOString() + ' apply done ==')
+  releaseLock()
   process.exit(1)
 }
 
+/* Restarting is the Host's job: this detached child carries no browser session, and the
+ * gateway answered its loopback POST with 401 after every successful batch. The Host
+ * watches this process exit with code 0 and launches the restart helper itself. */
 say('pnpm ok - asking DSH to restart')
-/* The Host answers 409 installing while it still believes the profile is being written,
- * which is exactly the moment this request arrives: pnpm has just exited. Retry instead
- * of leaving the restart undone after a six-minute install. */
-for (let attempt = 1; attempt <= 6; attempt += 1) {
-  try {
-    const response = await fetch('http://127.0.0.1:' + port + '/ui-optimize/desktop/restart', {
-      method: 'POST',
-      headers: { 'x-ui-optimize-apply': '1' },
-    })
-    say('restart response ' + response.status + (attempt > 1 ? ' (attempt ' + attempt + ')' : ''))
-    if (response.status < 400) break
-  } catch (error) {
-    say('restart request failed: ' + String(error && error.message ? error.message : error))
-  }
-  await new Promise(function (done) { setTimeout(done, 5000) })
-}
 say('== ' + new Date().toISOString() + ' apply done ==')
+releaseLock()
 `
   return body
 }
 
-function writeApplyNodeScript(specs, port, profile, ctx) {
+function writeApplyNodeScript(specs, port, profile, ctx, runId) {
   mkdirSync(APPLY_DIR, { recursive: true })
   const script = join(APPLY_DIR, 'apply.mjs')
-  writeFileSync(script, renderApplyNodeScript(specs, port, profile, ctx), { mode: 0o700 })
+  writeFileSync(script, renderApplyNodeScript(specs, port, profile, ctx, runId), { mode: 0o700 })
   return script
 }
 
@@ -1034,7 +1087,7 @@ async function handleRequest(ctx, request, response) {
     // only honest progress report is its own log. Reading it costs one small file read.
     if (request.method !== 'GET') return reply(405, { ok: false, reason: 'method-not-allowed' })
     const logPath = join(APPLY_DIR, 'apply.log')
-    if (!existsSync(logPath)) return reply(200, { ok: true, lines: [], running: false, mtime: null })
+    if (!existsSync(logPath)) return reply(200, { ok: true, lines: [], running: false, runId: null, mtime: null })
     let text = ''
     try {
       text = readFileSync(logPath, 'utf8')
@@ -1050,16 +1103,22 @@ async function handleRequest(ctx, request, response) {
     }
     let lastStart = -1
     for (let i = all.length - 1; i >= 0; i -= 1) {
-      if (all[i].indexOf('apply start') !== -1) {
+      /* 'apply queued' is written by the Host before it spawns the child, so a page
+       * polling right after the click never mistakes the previous finished run for
+       * the new one. */
+      if (all[i].indexOf('apply start') !== -1 || all[i].indexOf('apply queued') !== -1) {
         lastStart = i
         break
       }
     }
-    const running = lastStart >= 0 && !all.slice(lastStart).some(function (line) { return line.indexOf('apply done') !== -1 })
+    const running = lastStart >= 0 && !all.slice(lastStart).some(function (line) {
+      return line.indexOf('apply done') !== -1
+    })
     /* Only the current run: older runs are history, and showing them made a finished
      * batch look like it was still installing. */
     const current = lastStart >= 0 ? all.slice(lastStart) : []
-    return reply(200, { ok: true, lines: current.slice(-60), running, mtime })
+    const runMatch = lastStart >= 0 ? /run=([A-Za-z0-9._-]+)/.exec(all[lastStart]) : null
+    return reply(200, { ok: true, lines: current.slice(-60), running, runId: runMatch ? runMatch[1] : null, mtime })
   }
   if (pathname === APPLY_PATH) {
     if (request.method !== 'POST') return reply(405, { ok: false, reason: 'method-not-allowed' })
@@ -1079,6 +1138,20 @@ async function handleRequest(ctx, request, response) {
         message: error instanceof Error ? error.message : String(error),
       })
     }
+    /* Refuse a second batch outright. The page disables its button, but a remount, a
+     * second tab, or a retry right after a refresh can still fire another POST; two
+     * pnpm processes writing the same node_modules produced ERR_PNPM_ENOENT renames
+     * and rolled back half-installed packages. */
+    if (applyBatchActive()) {
+      return reply(409, {
+        ok: false,
+        reason: 'busy',
+        message: 'An update batch is already running; wait for it to finish before starting another.',
+      })
+    }
+    applyDispatching = true
+    const logPath = join(APPLY_DIR, 'apply.log')
+    let queuedLogged = false
     try {
       // Two shapes, one contract: Linux stages a bash script and asks the fnOS gateway
       // socket to restart; Windows (the desktop app) stages a Node script and restarts
@@ -1095,8 +1168,14 @@ async function handleRequest(ctx, request, response) {
           message: 'No package.json under the profile directory: ' + profile,
         })
       }
+      const runId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+      mkdirSync(APPLY_DIR, { recursive: true })
+      /* The marker is what a polling page sees first: it names this run, so the previous
+       * run's finished log cannot be mistaken for this batch's verdict. */
+      appendFileSync(logPath, '== ' + new Date().toISOString() + ' apply queued (node) run=' + runId + ' ==\n')
+      queuedLogged = true
       const script = windows
-        ? writeApplyNodeScript(specs, resolveRestartPort(ctx), profile, ctx)
+        ? writeApplyNodeScript(specs, resolveRestartPort(ctx), profile, ctx, runId)
         : writeApplyScript(specs, profile)
       const child = windows
         ? spawn(process.execPath, [script], {
@@ -1105,25 +1184,64 @@ async function handleRequest(ctx, request, response) {
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
           })
         : spawn('/bin/bash', [script], { detached: true, stdio: 'ignore' })
+      applyChild = child
       // Never let a failed exec kill the host: without this listener Node rethrows.
       child.on('error', function (error) {
+        if (applyChild === child) applyChild = null
         try {
           appendFileSync(
-            join(APPLY_DIR, 'apply.log'),
-            '== ' + new Date().toISOString() + ' spawn failed: ' + (error && error.message ? error.message : String(error)) + ' ==\n',
+            logPath,
+            '== ' + new Date().toISOString() + ' spawn failed: ' + (error && error.message ? error.message : String(error)) + ' ==\n'
+              + '== ' + new Date().toISOString() + ' apply done ==\n',
           )
         } catch {
           /* logging must never be the thing that breaks the request */
         }
       })
+      child.once('exit', function (code) {
+        if (applyChild === child) applyChild = null
+        if (!windows || code !== 0) return
+        /* The child has no browser session: its authenticated POST to the restart route
+         * came back 401, so the batch finished installed while the old Host kept
+         * running. The Host itself owns the restart helper; schedule it here. */
+        try {
+          const executable = desktopExecutable()
+          if (executable === undefined || !existsSync(executable) || restartInFlight()) return
+          writeWatchdogs(executable, 'restart')
+          const helperPid = launchRestartHelper(executable, 'restart')
+          if (helperPid !== undefined) restartingSince = Date.now()
+        } catch (error) {
+          try {
+            appendFileSync(
+              logPath,
+              '== ' + new Date().toISOString() + ' restart launch failed: ' + (error && error.message ? error.message : String(error)) + ' ==\n',
+            )
+          } catch {
+            /* logging must never break the host */
+          }
+        }
+      })
       child.unref()
-      return reply(202, { ok: true, specs: specs.length, logPath: join(APPLY_DIR, 'apply.log') })
+      return reply(202, { ok: true, specs: specs.length, runId, logPath })
     } catch (error) {
+      if (queuedLogged) {
+        try {
+          appendFileSync(
+            logPath,
+            '== ' + new Date().toISOString() + ' spawn failed: ' + (error && error.message ? error.message : String(error)) + ' ==\n'
+              + '== ' + new Date().toISOString() + ' apply done ==\n',
+          )
+        } catch {
+          /* logging must never be the thing that breaks the request */
+        }
+      }
       return reply(500, {
         ok: false,
         reason: 'spawn-failed',
         message: error instanceof Error ? error.message : String(error),
       })
+    } finally {
+      applyDispatching = false
     }
   }
   if (pathname !== RESTART_PATH) return reply(404, { ok: false, reason: 'not-found' })

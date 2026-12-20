@@ -2929,6 +2929,9 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
            * batch started, and the next poll took it straight back. 'pending' means
            * queued-but-unproven, and only a finished run may claim a verdict. */
           const [applyStatus, setApplyStatus] = React.useState('pending')
+          /* The run id returned by THIS click's POST. Polls for any other run are stale
+           * log from an earlier attempt and must not colour these rows. */
+          const expectedApplyRun = React.useRef('')
           /* Per-package verdicts come from the staged log, never from the click. The
            * batch now runs one pnpm call per plugin, so each row can carry its own
            * outcome ('run' / 'ok' / 'fail') instead of one shared batch colour. */
@@ -2976,6 +2979,8 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             function tick() {
               readApplyLog().then(function (data) {
                 if (stopped || !data) return
+                const expected = expectedApplyRun.current
+                if (expected && data.runId && String(data.runId) !== expected) return
                 markPackages(data.lines)
                 setApplyLog(data.lines.slice(-8))
                 setApplyRunning(data.running === true)
@@ -2988,21 +2993,26 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
                 }
                 const rolledBack = /rolling back|rolled back/i.test(text)
                 setApplyStatus(rolledBack ? 'failed' : 'succeeded')
-                if (!rolledBack) return
-                /* A rolled-back batch changed nothing on disk, so its rows must not turn
-                 * green: turn them red and keep the last log line as the reason. */
-                const reason = data.lines
-                  .filter(function (line) {
-                    return line.indexOf('apply start') === -1 && line.indexOf('apply done') === -1 && line.trim() !== ''
-                  })
-                  .slice(-2)
-                  .join(' ')
-                  .trim()
+                /* Per-package outcomes are already on the rows (markPackages). Only a
+                 * failed package comes back to "retry": its state returns to failed so
+                 * a later rescan keeps the red row and the button counts it again.
+                 * Successful rows stay 'applied' until the host restarts. */
+                const summary = /apply summary (\d+)\/(\d+)/.exec(text)
+                const noneApplied = !!summary && Number(summary[1]) === 0 && Number(summary[2]) > 0
+                const anyFailed = text.indexOf('pkg failed ') !== -1
+                const anyBadRow = updateRun.rows.some(function (row) {
+                  return row.state === 'applied' && row.applyOutcome === 'fail'
+                })
+                if (!rolledBack && !noneApplied && !anyFailed && !anyBadRow) return
+                const reasonLine = data.lines.filter(function (line) {
+                  return line.indexOf('ERR_') !== -1 || line.indexOf('pkg failed ') !== -1 || line.indexOf('spawn failed') !== -1
+                }).slice(-1)[0] || ''
+                const reason = reasonLine.trim().slice(0, 200) || 'pnpm failed'
                 updateRun.set({
                   rows: updateRun.rows.map(function (row) {
-                    return row.state === 'applied'
-                      ? Object.assign({}, row, { state: 'failed', detail: reason || 'pnpm failed' })
-                      : row
+                    if (row.state !== 'applied') return row
+                    if (!rolledBack && !noneApplied && row.applyOutcome !== 'fail') return row
+                    return Object.assign({}, row, { state: 'failed', applyOutcome: '', detail: reason })
                   }),
                 })
               })
@@ -3145,6 +3155,12 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
               phaseRef.current = 'ready'
               setPhaseSafe('ready')
               setRows(function (previous) {
+                /* Registry rows arrive one by one while the scan runs. Never let a
+                 * late idle row overwrite a batch that is already installed or a
+                 * failure still waiting to be retried, or the card flickers back
+                 * to "update available" between polls. */
+                const existing = previous.find(function (item) { return item.name === row.name })
+                if (existing && (existing.state === 'applied' || existing.state === 'running' || existing.state === 'failed' || existing.state === 'succeeded')) return previous
                 const next = previous.filter(function (item) {
                   return item.name !== row.name
                 })
@@ -3168,7 +3184,11 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
              * since been installed (here or elsewhere) and must not linger. */
             setRows(function (previous) {
               const kept = previous.filter(function (row) {
-                return row.state === 'succeeded' || row.state === 'running'
+                /* 'applied' is a restart-install in flight or awaiting the restart: a
+                 * rescan must not drop it in favour of the idle row from the registry,
+                 * or the page flashes back to "updatable" and invites a second batch.
+                 * 'failed' keeps its red verdict and reason until the user retries. */
+                return row.state === 'succeeded' || row.state === 'running' || row.state === 'applied' || row.state === 'failed'
               })
               const merged = kept.slice()
               scan.rows.forEach(function (row) {
@@ -3220,8 +3240,17 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
           /* Declared before the badge effect: that effect's dependency array is
            * evaluated during render, so a later declaration would be a TDZ hit. */
           const pendingCount = rows.filter(function (row) {
-            return row.enabled === true && row.state !== 'running' && targetOf(row) !== null
+            if (row.enabled !== true || row.state === 'running' || targetOf(row) === null) return false
+            /* Already installed by the batch, only the restart is left. */
+            if (row.state === 'applied' && row.applyOutcome === 'ok') return false
+            return true
           }).length
+
+          /* A queued batch still writing node_modules: the first click has returned
+           * (busy is false again), but the button must not launch a second one. */
+          const applyBusy = rows.some(function (row) {
+            return row.state === 'applied' && row.applyOutcome !== 'ok' && row.applyOutcome !== 'fail'
+          })
 
           const eligible = rows.filter(function (row) {
             /* 'applied' means the host already queued this package and is about to
@@ -3296,8 +3325,13 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
           }
 
           async function updateAll() {
-            if (busy) return
-            const pendingRows = groups.pending.slice()
+            if (busy || applyBusy || updateRun.busy) return
+            /* The restart batch stays visible in its own section with its own
+             * "已更新" verdicts; only rows that still need an install are sent to
+             * the host. Re-sending the finished ones would reinstall them. */
+            const pendingRows = groups.pending.filter(function (row) {
+              return !(row.state === 'applied' && row.applyOutcome === 'ok')
+            })
             const targets = eligible.map(function (row) {
               return { name: row.name, from: row.installed, target: targetOf(row) }
             })
@@ -3371,7 +3405,8 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             let applyError = ''
             if (pendingRows.length > 0) {
               try {
-                await applyPending(pendingRows)
+                const payload = await applyPending(pendingRows)
+                expectedApplyRun.current = String((payload && payload.runId) || '')
                 appliedPending = pendingRows.length
                 /* The host answers 202 before pnpm starts, so show the batch as in
                  * flight right away — otherwise the click looks like a no-op until
@@ -3381,7 +3416,7 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
                  * each plugin reboots the host on its own. The line under the
                  * batch says it once. */
                 pendingRows.forEach(function (row) {
-                  patch(row.name, { state: 'applied', percent: null, detail: '' })
+                  patch(row.name, { state: 'applied', percent: null, detail: '', applyOutcome: '' })
                 })
               } catch (err) {
                 applyFailed = true
@@ -3442,9 +3477,9 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
                 className: 'dsuik-up-btn is-primary',
                 /* One button covers both batches: what the host can replace now,
                  * plus what it will replace on the next start. */
-                disabled: busy || phase !== 'ready' || eligible.length + pendingCount === 0,
+                disabled: busy || applyBusy || phase !== 'ready' || eligible.length + pendingCount === 0,
                 onClick: updateAll,
-              }, busy
+              }, busy || applyBusy
                 ? translate('updates.updating')
                 : translate('updates.updateAll') + ' (' + String(eligible.length + pendingCount) + ')'),
             ),
@@ -3646,6 +3681,10 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
              * otherwise a forced update disappears into the "waiting" list while
              * its progress bar is still moving. */
             const ready = row.state === 'succeeded' || row.state === 'running' || targetOf(row) !== null
+            /* Everything handled by the restart batch — queued, running, done or
+             * failed — stays under "需停机更新" until DSH restarts. Moving the done
+             * ones up to "可更新" made the module read as if they were still
+             * available to update. */
             if (row.enabled === true && row.state !== 'running' && targetOf(row) !== null) groups.pending.push(row)
             else if (ready) groups.ready.push(row)
             else if (row.compat && row.state !== 'succeeded') groups.blocked.push(row)
