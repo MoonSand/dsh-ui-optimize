@@ -178,6 +178,43 @@ console.log('apply helpers')
   check('the helper releases its lock', many.includes('releaseLock()') && many.indexOf('releaseLock()') > many.indexOf("'apply summary '"), '')
   const withRun = renderApplyNodeScript(['a@1.0.0'], 1234, join(root, 'fake-profile'), undefined, 'probe-run-42')
   check('the helper stamps and echoes its run id', withRun.includes('const runId = "probe-run-42"') && withRun.includes("' apply start (node) run=' + runId"), '')
+
+  /* Non-Windows helper: per-package like the Node one, so the page receives the same
+   * `pkg ...` markers and a failed package restores only its own manifests. */
+  const { renderApplyScript, applyLogWindow } = await import('../desktop-restart.host.js')
+  const bashScript = renderApplyScript(['a@1.0.0', 'b@2.0.0'], join(root, 'fake profile'))
+  check('the bash helper loops over packages', bashScript.includes('for spec in "${specs[@]}"; do'), '')
+  check('the bash helper emits pkg start', bashScript.includes('echo "pkg start $spec"'), '')
+  check('the bash helper emits pkg ok', bashScript.includes('echo "pkg ok $spec"'), '')
+  check('the bash helper emits pkg failed', bashScript.includes('echo "pkg failed $spec (restored)"'), '')
+  check('the bash helper keeps one backup per package', bashScript.includes('pkg_backup="package.json.bak-') && bashScript.includes('-${index}"'), '')
+  check('the bash helper restores only the failed package', bashScript.includes('cp -p "$pkg_backup" package.json') && bashScript.includes('cp -p "$lock_backup" pnpm-lock.yaml'), '')
+  check('the bash helper reports a summary line', bashScript.includes('echo "apply summary $applied/${#specs[@]} updated"'), '')
+  check('the bash helper needs an applied package to restart', bashScript.includes('if [ $applied -eq 0 ]; then'), '')
+  check('the bash helper keeps the restart fire-and-forget', bashScript.includes('__fnos-gateway/control/web/restart') && bashScript.includes('2>&1 & )'), '')
+  check('the bash helper never prints rolling back', !/rolling back|rolled back/i.test(bashScript), '')
+  const scratchSh = join(tmpdir(), 'dsh-ui-optimize-smoke-apply.sh')
+  writeFileSync(scratchSh, bashScript)
+  const bashCheck = spawnSync('bash', ['-n', scratchSh], { encoding: 'utf8' })
+  if (bashCheck.error !== undefined && ['EPERM', 'EACCES', 'ENOENT'].includes(bashCheck.error.code)) {
+    console.log('  skip the generated bash helper cannot be checked in this sandbox')
+  } else {
+    check('the generated bash helper parses', bashCheck.status === 0, String(bashCheck.stderr || '').slice(0, 300))
+  }
+  /* The page reads verdicts from the markers; pnpm's progress output must not push
+   * earlier packages' markers out of the 60-line tail. */
+  const noisy = ['== 2026-01-01T00:00:00Z apply queued run=r1 ==', '== 2026-01-01T00:00:01Z apply start ==', 'pkg start a@1.0.0']
+  for (let i = 0; i < 80; i += 1) noisy.push('Progress: resolved ' + i)
+  noisy.push('pkg ok a@1.0.0', 'Progress: done', 'pkg start b@2.0.0')
+  for (let i = 0; i < 80; i += 1) noisy.push('Progress: resolved b' + i)
+  noisy.push('pkg failed b@2.0.0 (restored)', 'apply summary 1/2 updated', '== 2026-01-01T00:00:02Z apply done (rc=0) ==')
+  const windowed = applyLogWindow(noisy)
+  check('log window keeps markers beyond the 60-line tail', windowed.includes('pkg ok a@1.0.0') && windowed.includes('pkg failed b@2.0.0 (restored)') && windowed.includes('apply summary 1/2 updated'), '')
+  check('log window keeps log order', windowed.indexOf('pkg ok a@1.0.0') < windowed.indexOf('pkg failed b@2.0.0 (restored)'), '')
+  check('log window still carries the raw tail', windowed[windowed.length - 1].indexOf('apply done') !== -1, '')
+  check('the client recognizes a clean legacy batch finish', client.includes("(!sawPackageMarkers && !batchFailed) ? 'ok' : 'fail'"), '')
+  check('finished restart rows are not carried over a fresh scan', client.includes("if (row.state === 'applied' && row.applyOutcome === 'ok') return false"), '')
+  check('the client rescans after a connection reset', client.includes("ctx.on('connection/reset'"), '')
 }
 
 /* ---------- verdict ---------- */

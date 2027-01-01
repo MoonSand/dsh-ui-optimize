@@ -787,12 +787,11 @@ export function resolveRestartPort(ctx) {
   return process.env.DSH_UPSTREAM_PORT || '3080'
 }
 
-/** Write the detached apply script and return its path. The script installs the
- *  pinned versions, rolls back both files when pnpm fails, and only then asks the
- *  fnOS gateway to restart DSH — so a failure leaves the old versions in place. */
-function writeApplyScript(specs, profile) {
-  mkdirSync(APPLY_DIR, { recursive: true })
-  const script = join(APPLY_DIR, 'apply.sh')
+/** The bash helper used on fnOS (every non-Windows host): one pnpm add per package,
+ *  with the same `pkg ...` markers as the Node helper so the page can judge each row
+ *  on its own. A failed package restores only its own manifests; the batch asks the
+ *  fnOS gateway to restart DSH only when at least one package landed. */
+export function renderApplyScript(specs, profile) {
   const log = join(APPLY_DIR, 'apply.log')
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
   const lines = [
@@ -801,29 +800,50 @@ function writeApplyScript(specs, profile) {
     'exec >>' + JSON.stringify(log) + ' 2>&1',
     'echo "== $(date -Is) apply start =="',
     'cd ' + JSON.stringify(profile) + ' || { echo "no profile dir"; exit 1; }',
-    'cp -p package.json package.json.bak-' + stamp,
-    'cp -p pnpm-lock.yaml pnpm-lock.yaml.bak-' + stamp + ' 2>/dev/null || true',
     'sleep 1',
-    '/vol1/@apphome/fn-deepseek-harness/.npm-global/bin/pnpm add ' +
-      specs.map((spec) => JSON.stringify(spec)).join(' ') +
-      ' --registry=' + APPLY_REGISTRY,
-    'rc=$?',
-    'if [ $rc -ne 0 ]; then',
-    '  echo "pnpm failed rc=$rc — rolling back"',
-    '  cp -p package.json.bak-' + stamp + ' package.json',
-    '  cp -p pnpm-lock.yaml.bak-' + stamp + ' pnpm-lock.yaml 2>/dev/null || true',
-    'else',
-    '  echo "pnpm ok — asking the gateway to restart DSH"',
+    'applied=0',
+    'index=0',
+    'specs=(' + specs.map((spec) => JSON.stringify(spec)).join(' ') + ')',
+    'for spec in "${specs[@]}"; do',
+    '  pkg_backup="package.json.bak-' + stamp + '-${index}"',
+    '  lock_backup="pnpm-lock.yaml.bak-' + stamp + '-${index}"',
+    '  cp -p package.json "$pkg_backup"',
+    '  cp -p pnpm-lock.yaml "$lock_backup" 2>/dev/null || true',
+    '  echo "pkg start $spec"',
+    '  /vol1/@apphome/fn-deepseek-harness/.npm-global/bin/pnpm add "$spec" --registry=' + APPLY_REGISTRY,
+    '  rc=$?',
+    '  if [ $rc -ne 0 ]; then',
+    '    echo "pnpm failed rc=$rc for $spec"',
+    '    cp -p "$pkg_backup" package.json',
+    '    cp -p "$lock_backup" pnpm-lock.yaml 2>/dev/null || true',
+    '    echo "pkg failed $spec (restored)"',
+    '  else',
+    '    applied=$((applied + 1))',
+    '    echo "pkg ok $spec"',
+    '  fi',
+    '  index=$((index + 1))',
+    'done',
+    'echo "apply summary $applied/${#specs[@]} updated"',
+    'if [ $applied -eq 0 ]; then',
+    '  echo "== $(date -Is) apply done (rc=1) =="',
+    '  exit 1',
+    'fi',
+    'echo "pnpm ok — asking the gateway to restart DSH"',
     /* Fire and forget: the gateway answers only after it has stopped this process, so
      * waiting for the response here can only ever end in a timeout — and a timeout that
      * leaves DSH running, which is exactly what happened on 2026-11-23 01:00. */
     '  ( curl -sS -m 3 --unix-socket ' + JSON.stringify(process.env.DSH_GATEWAY_SOCK || '/vol1/@appcenter/fn-deepseek-harness/app.sock') +
       ' -X POST -H "x-requested-with: fetch" -H "x-trim-isadmin: true" http://localhost/__fnos-gateway/control/web/restart >/dev/null 2>&1 & )',
-    '  echo "restart requested — not waiting, the gateway is about to stop this process"',
-    'fi',
-    'echo "== $(date -Is) apply done (rc=$rc) =="',
+    'echo "restart requested — not waiting, the gateway is about to stop this process"',
+    'echo "== $(date -Is) apply done (rc=0) =="',
   ]
-  writeFileSync(script, lines.join('\n') + '\n', { mode: 0o700 })
+  return lines.join('\n') + '\n'
+}
+
+function writeApplyScript(specs, profile) {
+  mkdirSync(APPLY_DIR, { recursive: true })
+  const script = join(APPLY_DIR, 'apply.sh')
+  writeFileSync(script, renderApplyScript(specs, profile), { mode: 0o700 })
   return script
 }
 
@@ -1035,6 +1055,33 @@ function writeApplyNodeScript(specs, port, profile, ctx, runId) {
   return script
 }
 
+/**
+ * The page judges each row from the log's `pkg ...` markers, but pnpm's progress
+ * output runs to dozens of lines per package. A plain tail of 60 lines would drop
+ * every marker except the last package's and the page would call the earlier ones
+ * failed. Keep the raw tail for display and every verdict marker of this run, in
+ * log order.
+ */
+export function applyLogWindow(current) {
+  const tailStart = Math.max(0, current.length - 60)
+  const isMarker = function (line) {
+    return line.indexOf('pkg start ') === 0
+      || line.indexOf('pkg ok ') === 0
+      || line.indexOf('pkg failed ') === 0
+      || line.indexOf('apply summary ') === 0
+      || line.indexOf('apply queued') !== -1
+      || line.indexOf('apply start') !== -1
+      || line.indexOf('apply done') !== -1
+      || line.indexOf('rolling back') !== -1
+      || line.indexOf('rolled back') !== -1
+      || line.indexOf('ERR_') !== -1
+      || line.indexOf('spawn failed') !== -1
+  }
+  return current.filter(function (line, index) {
+    return index >= tailStart || isMarker(line)
+  })
+}
+
 async function handleRequest(ctx, request, response) {
   const reply = (status, body) => {
     response.writeHead(status, {
@@ -1118,7 +1165,7 @@ async function handleRequest(ctx, request, response) {
      * batch look like it was still installing. */
     const current = lastStart >= 0 ? all.slice(lastStart) : []
     const runMatch = lastStart >= 0 ? /run=([A-Za-z0-9._-]+)/.exec(all[lastStart]) : null
-    return reply(200, { ok: true, lines: current.slice(-60), running, runId: runMatch ? runMatch[1] : null, mtime })
+    return reply(200, { ok: true, lines: applyLogWindow(current), running, runId: runMatch ? runMatch[1] : null, mtime })
   }
   if (pathname === APPLY_PATH) {
     if (request.method !== 'POST') return reply(405, { ok: false, reason: 'method-not-allowed' })

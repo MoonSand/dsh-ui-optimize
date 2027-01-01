@@ -2945,12 +2945,19 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             const ok = new Set()
             const bad = new Set()
             let finished = false
+            let sawPackageMarkers = false
             for (const line of lines) {
-              if (line.indexOf('pkg start ') === 0) started.add(specName(line.slice(10)))
-              else if (line.indexOf('pkg ok ') === 0) ok.add(specName(line.slice(7)))
-              else if (line.indexOf('pkg failed ') === 0) bad.add(specName(line.slice(11)))
+              if (line.indexOf('pkg start ') === 0) { started.add(specName(line.slice(10))); sawPackageMarkers = true }
+              else if (line.indexOf('pkg ok ') === 0) { ok.add(specName(line.slice(7))); sawPackageMarkers = true }
+              else if (line.indexOf('pkg failed ') === 0) { bad.add(specName(line.slice(11))); sawPackageMarkers = true }
               else if (line.indexOf('apply done') !== -1) finished = true
             }
+            /* Legacy batch logs (the non-Windows helper before it went per-package) carry
+             * no `pkg ...` markers: one pnpm run for the whole batch. A clean finish still
+             * means every queued row landed; a rollback means none of them did. */
+            const batchFailed = lines.some(function (line) {
+              return /rolling back|rolled back/i.test(line)
+            })
             let touched = false
             const next = updateRun.rows.map(function (row) {
               if (row.state !== 'applied') return row
@@ -2958,7 +2965,7 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
               if (ok.has(row.name)) outcome = 'ok'
               else if (bad.has(row.name)) outcome = 'fail'
               else if (started.has(row.name)) outcome = 'run'
-              else if (finished) outcome = 'fail'
+              else if (finished) outcome = (!sawPackageMarkers && !batchFailed) ? 'ok' : 'fail'
               if (outcome === (row.applyOutcome || '')) return row
               touched = true
               const detail = outcome === 'fail'
@@ -3124,7 +3131,12 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
              * only in-flight rows meant a failed batch went back to plain frames as soon
              * as the list refreshed, which reads like the click fixed everything. */
             const carried = updateRun.rows.filter(function (row) {
-              return row.state !== undefined && row.state !== 'idle'
+              if (row.state === undefined || row.state === 'idle') return false
+              /* A restart-batch row that already finished successfully is only a receipt:
+               * a fresh scan is the truth now. Carrying it over pinned green "已更新"
+               * cards under 需停机更新 forever, even after "重新检查". */
+              if (row.state === 'applied' && row.applyOutcome === 'ok') return false
+              return true
             })
             if (warm) {
               const merged = carried.slice()
@@ -3160,7 +3172,8 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
                  * failure still waiting to be retried, or the card flickers back
                  * to "update available" between polls. */
                 const existing = previous.find(function (item) { return item.name === row.name })
-                if (existing && (existing.state === 'applied' || existing.state === 'running' || existing.state === 'failed' || existing.state === 'succeeded')) return previous
+                const finishedOk = existing && existing.state === 'applied' && existing.applyOutcome === 'ok'
+                if (existing && !finishedOk && (existing.state === 'applied' || existing.state === 'running' || existing.state === 'failed' || existing.state === 'succeeded')) return previous
                 const next = previous.filter(function (item) {
                   return item.name !== row.name
                 })
@@ -3184,6 +3197,9 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
              * since been installed (here or elsewhere) and must not linger. */
             setRows(function (previous) {
               const kept = previous.filter(function (row) {
+                /* A finished success row is done; the fresh scan replaces it instead of
+                 * letting it linger in its old section. */
+                if (row.state === 'applied' && row.applyOutcome === 'ok') return false
                 /* 'applied' is a restart-install in flight or awaiting the restart: a
                  * rescan must not drop it in favour of the idle row from the registry,
                  * or the page flashes back to "updatable" and invites a second batch.
@@ -3209,6 +3225,26 @@ button.muik-shelf-row:focus-visible{outline:2px solid var(--dsw-alias-brand-prim
             }
             setPhaseSafe('ready')
           }
+
+          /* A Host restart reconnects the page without reloading it; the finished
+           * rows would otherwise keep sitting under 需停机更新 forever. Re-scan once
+           * the connection has come back. */
+          React.useEffect(function () {
+            if (typeof ctx.on !== 'function') return undefined
+            let off
+            try {
+              off = ctx.on('connection/reset', function () {
+                load(true)
+              })
+            } catch (err) {
+              off = undefined
+            }
+            return function () {
+              if (typeof off === 'function') {
+                try { off() } catch (err) { /* disposer already gone */ }
+              }
+            }
+          }, [])
 
           /* What this row would install, or null when the 24-hour rule (and the
            * optional fallback) leaves nothing safe to install. */
